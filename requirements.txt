@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+python-multipart
+pandas
+numpy
+scikit-learn
+scipy
+pydantic
+pytest
+httpx
+# Optional: install cleanlab for the optional cleanlab check.
+# cleanlab
