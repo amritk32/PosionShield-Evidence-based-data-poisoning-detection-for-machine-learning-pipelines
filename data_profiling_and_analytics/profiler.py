@@ -13,6 +13,9 @@ from schemas.analytics_schema import (
 )
 from schemas.common_schema import ColumnType, TaskType
 
+HIGH_CARDINALITY_MIN_DISTINCT = 20
+HIGH_CARDINALITY_RATIO = 0.5
+
 _CLASSIFICATION_TASKS = {
     TaskType.BINARY_CLASSIFICATION,
     TaskType.MULTICLASS_CLASSIFICATION,
@@ -77,8 +80,8 @@ def _string_counts(series: pd.Series, limit: int | None = None) -> dict[str, int
     return {str(value): int(count) for value, count in counts.items()}
 
 
-def _eta_squared(response: pd.Series, groups: pd.Series) -> float | None:
-    """Compute ANOVA eta-squared for a numeric response and categorical groups."""
+def _eta(response: pd.Series, groups: pd.Series) -> float | None:
+    """Compute eta for a numeric response and categorical groups."""
     numeric_values = _numeric_array(response)
     group_codes, _ = pd.factorize(groups, sort=False)
     valid = np.isfinite(numeric_values) & (group_codes >= 0)
@@ -98,7 +101,8 @@ def _eta_squared(response: pd.Series, groups: pd.Series) -> float | None:
             len(group_values)
             * (float(np.mean(group_values)) - float(np.mean(numeric_values))) ** 2
         )
-    return float(np.clip(between_group_sum_squares / total_sum_squares, 0.0, 1.0))
+    eta_squared = between_group_sum_squares / total_sum_squares
+    return float(np.sqrt(np.clip(eta_squared, 0.0, 1.0)))
 
 
 def _cramers_v(feature: pd.Series, target: pd.Series) -> float | None:
@@ -156,15 +160,16 @@ def _target_association(
     task_type: TaskType,
 ) -> float | None:
     """Compute the task-appropriate association between a feature and target."""
-    # Classification uses eta-squared for numeric features and Cramer's V for categorical ones;
-    # regression uses absolute Spearman correlation for numeric features and eta-squared otherwise.
+    # Classification uses eta for numeric features and Cramer's V for categorical
+    # ones; regression uses absolute Spearman correlation for numeric features
+    # and eta for categorical features.
     if task_type in _CLASSIFICATION_TASKS:
         if column_type == ColumnType.NUMERIC:
-            return _eta_squared(feature, target)
+            return _eta(feature, target)
         return _cramers_v(feature, target)
     if column_type == ColumnType.NUMERIC:
         return _spearman_association(feature, target)
-    return _eta_squared(target, feature)
+    return _eta(target, feature)
 
 
 def profile_dataset(
@@ -198,10 +203,25 @@ def profile_dataset(
         )
         is_all_missing = cardinality == 0
         is_constant = cardinality == 1
+        is_high_cardinality = (
+            column_type == ColumnType.ID_LIKE
+            or (
+                column_type == ColumnType.TEXT
+                and row_count > 0
+                and cardinality > HIGH_CARDINALITY_RATIO * row_count
+            )
+            or (
+                column_type == ColumnType.CATEGORICAL
+                and cardinality > HIGH_CARDINALITY_MIN_DISTINCT
+                and row_count > 0
+                and cardinality > HIGH_CARDINALITY_RATIO * row_count
+            )
+        )
         is_excluded = (
             column_type in {ColumnType.ID_LIKE, ColumnType.TEXT, ColumnType.DATETIME}
             or is_constant
             or is_all_missing
+            or is_high_cardinality
         )
 
         column_types[column_name] = column_type
@@ -210,9 +230,7 @@ def profile_dataset(
             excluded_columns.append(column_name)
         if is_constant:
             constant_columns.append(column_name)
-        if column_type == ColumnType.ID_LIKE or (
-            row_count > 0 and cardinality > row_count * 0.5
-        ):
+        if is_high_cardinality:
             high_cardinality_columns.append(column_name)
         if missing_count > 0:
             columns_with_missing.append(column_name)

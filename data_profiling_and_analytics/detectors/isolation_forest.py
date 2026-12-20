@@ -8,6 +8,8 @@ from common.exceptions import ModuleSkipped
 from data_profiling_and_analytics.model_matrix import build_model_matrix
 from schemas.analytics_schema import AnomalyEvidence, DatasetAnalyticsInput
 
+MAX_FLAG_FRACTION = 0.10
+
 
 def run(
     df: pd.DataFrame,
@@ -29,6 +31,15 @@ def run(
         return []
 
     anomaly_values = -model.score_samples(matrix)
+    max_flagged_count = int(len(df.index) * MAX_FLAG_FRACTION)
+    if flagged_positions.size > max_flagged_count:
+        ranked_positions = flagged_positions[
+            np.argsort(anomaly_values[flagged_positions])[::-1]
+        ]
+        flagged_positions = ranked_positions[:max_flagged_count]
+    if flagged_positions.size == 0:
+        return []
+
     value_range = float(np.max(anomaly_values) - np.min(anomaly_values))
     if value_range > 0:
         normalized_scores = (anomaly_values - np.min(anomaly_values)) / value_range

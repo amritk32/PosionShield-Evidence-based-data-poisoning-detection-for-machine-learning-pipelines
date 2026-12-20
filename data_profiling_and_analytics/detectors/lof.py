@@ -8,6 +8,7 @@ from common.exceptions import ModuleSkipped
 from data_profiling_and_analytics.model_matrix import build_model_matrix
 from schemas.analytics_schema import AnomalyEvidence, DatasetAnalyticsInput
 
+MAX_FLAG_FRACTION = 0.10
 _MAX_TRAINING_ROWS = 20000
 
 
@@ -58,7 +59,16 @@ def run(
         anomaly_values = -model.score_samples(matrix[scored_positions])
 
     flagged = predictions == -1
-    flagged_positions = scored_positions[flagged]
+    flagged_prediction_positions = np.flatnonzero(flagged)
+    max_flagged_count = int(row_count * MAX_FLAG_FRACTION)
+    if flagged_prediction_positions.size > max_flagged_count:
+        order = np.argsort(anomaly_values[flagged_prediction_positions])[::-1]
+        flagged_prediction_positions = flagged_prediction_positions[
+            order[:max_flagged_count]
+        ]
+        flagged = np.zeros_like(flagged, dtype=bool)
+        flagged[flagged_prediction_positions] = True
+    flagged_positions = scored_positions[flagged_prediction_positions]
     if flagged_positions.size == 0:
         return []
 

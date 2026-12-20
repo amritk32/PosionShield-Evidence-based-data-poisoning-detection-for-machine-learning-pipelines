@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 
+import pandas as pd
 import pytest
 
 import common.paths as storage_paths
@@ -16,6 +17,9 @@ from data_ingestion.service import (
     load_dataset,
     validate_target,
 )
+from data_profiling_and_analytics.profiler import profile_dataset
+from schemas.analytics_schema import DatasetAnalyticsInput
+from schemas.common_schema import TaskType
 
 
 @pytest.fixture
@@ -53,6 +57,52 @@ def test_ingest_dataset_saves_metadata_and_read_only_source(storage_root):
     assert validate_target(response.dataset, "target") == []
 
 
+def test_missing_value_markers_preserve_literal_none(storage_root):
+    csv_content = b"feature,category,target\n1,None,a\n2,,b\n3,NA,a\n"
+
+    response = ingest_dataset(
+        io.BytesIO(csv_content),
+        "categories.csv",
+        "Category values",
+    )
+
+    assert response.is_valid is True
+    assert response.dataset is not None
+    dataframe = load_dataset(response.dataset.dataset_id)
+    assert dataframe["category"].iloc[0] == "None"
+    assert pd.isna(dataframe["category"].iloc[1])
+    assert pd.isna(dataframe["category"].iloc[2])
+    assert storage_paths.source_path(response.dataset.dataset_id).read_bytes() == csv_content
+
+
+def test_blank_column_header_is_renamed_and_excluded_from_profile(storage_root):
+    csv_content = b",feature,target\nid-1,1,a\nid-2,2,b\nid-3,3,a\n"
+
+    response = ingest_dataset(
+        io.BytesIO(csv_content),
+        "blank-header.csv",
+        "Blank header dataset",
+    )
+
+    assert response.is_valid is True
+    assert response.dataset is not None
+    assert response.dataset.column_names == ["unnamed_1", "feature", "target"]
+    assert (
+        "Column(s) at position(s) 1 had no name and were renamed to unnamed_1."
+        in response.warnings
+    )
+    assert storage_paths.source_path(response.dataset.dataset_id).read_bytes() == csv_content
+
+    request = DatasetAnalyticsInput(
+        dataset_id=response.dataset.dataset_id,
+        target_column="target",
+        task_type=TaskType.BINARY_CLASSIFICATION,
+    )
+    _, profile = profile_dataset(load_dataset(response.dataset.dataset_id), request)
+
+    assert "unnamed_1" in profile.excluded_columns
+
+
 def test_ingest_dataset_collects_errors_without_writing_storage(storage_root):
     csv_content = b"same,same, \n1,2,3\n"
 
@@ -62,7 +112,8 @@ def test_ingest_dataset_collects_errors_without_writing_storage(storage_root):
     assert response.dataset is None
     assert any("Unsupported file extension" in error for error in response.errors)
     assert any("unique" in error for error in response.errors)
-    assert any("blank" in error for error in response.errors)
+    assert not any("blank" in error.lower() for error in response.errors)
+    assert any("position(s) 3" in warning for warning in response.warnings)
     assert not (storage_root / "datasets").exists()
 
 

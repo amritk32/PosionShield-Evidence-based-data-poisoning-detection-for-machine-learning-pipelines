@@ -46,6 +46,8 @@ from schemas.common_schema import ModuleStatus
 
 logger = logging.getLogger(__name__)
 
+MIN_IQR_COLUMNS_FOR_ROW_FLAG = 2
+
 Detector = Callable[
     [pd.DataFrame, list[str], DatasetAnalyticsInput],
     list[AnomalyEvidence],
@@ -166,8 +168,22 @@ def calculate_anomaly_score(
     detector_flags: list[set[int]] = []
     for detector_name in sorted(successful):
         flagged_rows: set[int] = set()
-        for evidence in evidence_by_detector.get(detector_name, []):
-            flagged_rows.update(evidence.sample_indices)
+        detector_evidence = evidence_by_detector.get(detector_name, [])
+        if detector_name == "iqr":
+            flagged_columns_by_row: dict[int, set[str]] = {}
+            for evidence in detector_evidence:
+                for position in evidence.sample_indices:
+                    flagged_columns_by_row.setdefault(position, set()).add(
+                        evidence.column_name
+                    )
+            flagged_rows = {
+                position
+                for position, columns in flagged_columns_by_row.items()
+                if len(columns) >= MIN_IQR_COLUMNS_FOR_ROW_FLAG
+            }
+        else:
+            for evidence in detector_evidence:
+                flagged_rows.update(evidence.sample_indices)
         detector_flags.append(flagged_rows)
 
     at_least_two = sum(

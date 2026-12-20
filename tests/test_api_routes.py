@@ -4,13 +4,13 @@ import hashlib
 import os
 from datetime import datetime, timezone
 
-import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
 import api.analytics as analytics_api
 import common.paths as storage_paths
 from common.json_io import save_json
+from data_ingestion.service import load_dataset
 from data_profiling_and_analytics.profiler import profile_dataset
 from main import app
 from schemas.analytics_schema import (
@@ -83,7 +83,7 @@ def test_analytics_routes_handle_marker_background_and_output(api_client, monkey
         marker_observations.append(
             storage_paths.running_marker_path(input.dataset_id).is_file()
         )
-        dataframe = pd.read_csv(storage_paths.source_path(input.dataset_id))
+        dataframe = load_dataset(input.dataset_id)
         column_analytics, profile = profile_dataset(dataframe, input)
         output = DatasetAnalyticsOutput(
             dataset_id=input.dataset_id,

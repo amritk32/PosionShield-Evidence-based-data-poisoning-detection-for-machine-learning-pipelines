@@ -18,6 +18,7 @@ _CLASSIFICATION_TASKS = {
     TaskType.BINARY_CLASSIFICATION,
     TaskType.MULTICLASS_CLASSIFICATION,
 }
+LABEL_CONSISTENCY_SATURATION = 0.25
 
 
 def run(
@@ -90,7 +91,9 @@ def run(
                 f"their label disagrees with at least 80% of their "
                 f"{neighbour_count} nearest neighbours."
             ),
-            evidence_score=float(min(1.0, fraction / 0.10)),
+            evidence_score=float(
+                min(1.0, fraction / LABEL_CONSISTENCY_SATURATION)
+            ),
             sample_indices=sorted(int(position) for position in flagged_positions),
         )
     ]

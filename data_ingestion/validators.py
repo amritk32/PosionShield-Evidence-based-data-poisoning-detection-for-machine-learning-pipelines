@@ -9,8 +9,25 @@ from data_ingestion.config import (
     MAX_COLUMNS,
     MAX_FILE_SIZE_MB,
     MAX_ROWS,
+    MISSING_MARKERS,
     SUPPORTED_EXTENSIONS,
 )
+
+
+def read_dataset_csv(path: Path) -> pd.DataFrame:
+    """Read an uploaded dataset using the shared missing-value markers."""
+    dataframe = pd.read_csv(
+        path,
+        keep_default_na=False,
+        na_values=MISSING_MARKERS,
+    )
+    dataframe.columns = [
+        f"unnamed_{position}"
+        if not str(column).strip() or str(column).startswith("Unnamed:")
+        else column
+        for position, column in enumerate(dataframe.columns, start=1)
+    ]
+    return dataframe
 
 
 def validate_extension(file_name: str) -> list[str]:
@@ -40,31 +57,42 @@ def read_column_names(path: Path) -> list[str]:
 
 
 def validate_column_names(column_names: list[str]) -> list[str]:
-    """Return errors for missing, blank, or duplicate column names."""
+    """Return errors for missing or duplicate column names."""
     errors: list[str] = []
     if len(column_names) < 2:
         errors.append("Dataset must contain at least 2 columns.")
 
-    blank_columns = [
-        str(index + 1)
-        for index, name in enumerate(column_names)
-        if not name.strip()
-    ]
-    if blank_columns:
-        errors.append(
-            "Column names must not be blank (column positions: "
-            f"{', '.join(blank_columns)})."
-        )
-
     seen: set[str] = set()
     duplicates: list[str] = []
     for name in column_names:
+        if not name.strip():
+            continue
         if name in seen and name not in duplicates:
             duplicates.append(name)
         seen.add(name)
     if duplicates:
         errors.append(f"Column names must be unique (duplicates: {', '.join(duplicates)}).")
     return errors
+
+
+def warn_unnamed_columns(column_names: list[str]) -> list[str]:
+    """Return a warning for blank or pandas-generated unnamed columns."""
+    unnamed_positions = [
+        position
+        for position, name in enumerate(column_names, start=1)
+        if not name.strip() or name.startswith("Unnamed:")
+    ]
+    if not unnamed_positions:
+        return []
+
+    positions = ", ".join(str(position) for position in unnamed_positions)
+    renamed_names = ", ".join(
+        f"unnamed_{position}" for position in unnamed_positions
+    )
+    return [
+        "Column(s) at position(s) "
+        f"{positions} had no name and were renamed to {renamed_names}."
+    ]
 
 
 def validate_dataframe(

@@ -19,10 +19,12 @@ from common.paths import dataset_dir, info_path, source_path
 from data_ingestion.config import MAX_FILE_SIZE_MB
 from data_ingestion.validators import (
     read_column_names,
+    read_dataset_csv,
     validate_column_names,
     validate_dataframe,
     validate_extension,
     validate_file_size,
+    warn_unnamed_columns,
 )
 from schemas.ingestion_schema import DatasetInfo, DatasetUploadResponse
 
@@ -89,10 +91,11 @@ def ingest_dataset(
                 errors.append(f"Unable to read CSV column names: {exc}")
                 column_names = []
 
+            warnings.extend(warn_unnamed_columns(column_names))
             errors.extend(validate_column_names(column_names))
 
             try:
-                dataframe = pd.read_csv(temporary_path)
+                dataframe = read_dataset_csv(temporary_path)
             except pd.errors.EmptyDataError:
                 errors.append("Dataset must not be empty.")
                 dataframe = None
@@ -101,8 +104,10 @@ def ingest_dataset(
                 dataframe = None
 
             if dataframe is not None:
-                shape_errors, warnings = validate_dataframe(dataframe)
+                errors.extend(validate_column_names(list(dataframe.columns)))
+                shape_errors, dataframe_warnings = validate_dataframe(dataframe)
                 errors.extend(shape_errors)
+                warnings.extend(dataframe_warnings)
 
         if errors:
             logger.warning("Dataset upload rejected with %d validation error(s).", len(errors))
@@ -164,7 +169,7 @@ def load_dataset(dataset_id: str) -> pd.DataFrame:
     csv_path = source_path(dataset_id)
     if not csv_path.is_file():
         raise DatasetNotFoundError(f"Dataset '{dataset_id}' was not found.")
-    return pd.read_csv(csv_path)
+    return read_dataset_csv(csv_path)
 
 
 def validate_target(dataset_info: DatasetInfo, target_column: str) -> list[str]:

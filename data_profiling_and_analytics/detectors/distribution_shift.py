@@ -11,6 +11,9 @@ from schemas.analytics_schema import AnomalyEvidence, DatasetAnalyticsInput
 from schemas.common_schema import ColumnType, TaskType
 
 _MAX_FOLDS = 5
+_P_VALUE_THRESHOLD = 0.01
+_MIN_EFFECT_SIZE = 0.2
+_RARE_CATEGORY_FRACTION = 0.02
 
 
 def _categorical_test(
@@ -18,8 +21,16 @@ def _categorical_test(
     is_validation_fold: np.ndarray,
 ) -> tuple[float, float] | None:
     """Return chi-square p-value and Cramer's V for a categorical feature."""
+    values = feature.astype("object")
+    category_counts = values.value_counts(dropna=False)
+    rare_categories = category_counts[
+        category_counts < len(values) * _RARE_CATEGORY_FRACTION
+    ].index
+    if len(rare_categories):
+        values = values.mask(values.isin(rare_categories), "__rare__")
+
     codes, categories = pd.factorize(
-        feature.astype("object"),
+        values,
         sort=False,
         use_na_sentinel=False,
     )
@@ -45,11 +56,15 @@ def _numeric_test(
     is_validation_fold: np.ndarray,
 ) -> tuple[float, float] | None:
     """Return the two-sample KS p-value and statistic for a numeric feature."""
-    values = pd.to_numeric(feature, errors="coerce").to_numpy(
+    numeric = pd.to_numeric(feature, errors="coerce").replace(
+        [np.inf, -np.inf],
+        np.nan,
+    )
+    values = numeric.to_numpy(
         dtype=np.float64,
         na_value=np.nan,
+        copy=True,
     )
-    values[~np.isfinite(values)] = np.nan
     validation_values = values[is_validation_fold]
     reference_values = values[~is_validation_fold]
     validation_values = validation_values[np.isfinite(validation_values)]
@@ -114,7 +129,10 @@ def run(
         )
         folds = splitter.split(positions)
 
-    best_by_column: dict[str, tuple[float, np.ndarray]] = {}
+    n_tests = len(usable_columns) * _MAX_FOLDS
+    p_value_threshold = _P_VALUE_THRESHOLD / n_tests
+    best_effect_by_column: dict[str, float] = {}
+    significant_columns: set[str] = set()
     for _, validation_positions in folds:
         is_validation_fold = np.zeros(row_count, dtype=bool)
         is_validation_fold[validation_positions] = True
@@ -129,26 +147,30 @@ def run(
             if result is None:
                 continue
             p_value, effect_size = result
-            threshold = 0.1
-            if p_value < 0.01 and effect_size > threshold:
-                current = best_by_column.get(str(column))
-                if current is None or effect_size > current[0]:
-                    best_by_column[str(column)] = (
-                        effect_size,
-                        validation_positions.copy(),
-                    )
+            key = str(column)
+            best_effect_by_column[key] = max(
+                effect_size,
+                best_effect_by_column.get(key, 0.0),
+            )
+            if (
+                p_value < p_value_threshold
+                and effect_size >= _MIN_EFFECT_SIZE
+            ):
+                significant_columns.add(key)
 
-    # Shuffled folds can still differ by chance, so distribution shift is only a weak signal.
+    # Distribution shifts in shuffled data are a weak signal even after correction.
     evidence: list[AnomalyEvidence] = []
-    for column, (effect_size, flagged_positions) in best_by_column.items():
+    for column, effect_size in best_effect_by_column.items():
+        if column not in significant_columns:
+            continue
         evidence.append(
             AnomalyEvidence(
                 evidence_id=f"distribution_shift-{len(evidence) + 1:03d}",
                 column_name=column,
                 detector_name="distribution_shift",
-                flagged_count=int(flagged_positions.size),
+                flagged_count=0,
                 anomaly_score=float(effect_size),
-                sample_indices=sorted(int(index) for index in flagged_positions),
+                sample_indices=[],
             )
         )
     return evidence

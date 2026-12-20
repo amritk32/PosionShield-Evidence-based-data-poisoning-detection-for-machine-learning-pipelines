@@ -7,6 +7,9 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.ensemble import IsolationForest as SklearnIsolationForest
+from sklearn.model_selection import KFold
+from sklearn.neighbors import LocalOutlierFactor as SklearnLocalOutlierFactor
 
 import common.paths as storage_paths
 import data_profiling_and_analytics.detectors.lof as lof_module
@@ -27,7 +30,11 @@ from data_profiling_and_analytics.integrity import (
     label_consistency,
 )
 from data_profiling_and_analytics.model_matrix import build_model_matrix
-from data_profiling_and_analytics.profiler import profile_dataset
+from data_profiling_and_analytics.profiler import (
+    compute_correlation_matrix,
+    get_feature_columns,
+    profile_dataset,
+)
 from data_profiling_and_analytics.runner import (
     CHECKS,
     DETECTORS,
@@ -83,10 +90,109 @@ def test_model_matrix_is_numeric_and_does_not_mutate_dataframe():
         matrix[:, 0],
         [-np.sqrt(2), 0.0, 0.0, np.sqrt(2)],
     )
-    assert matrix[:, 1].tolist() == [0.0, 1.0, 2.0, 0.0]
+    np.testing.assert_allclose(
+        matrix[:, 1],
+        [-0.90453403, 1.50755672, 0.30151134, -0.90453403],
+    )
     pd.testing.assert_frame_equal(dataframe, original)
     with pytest.raises(ModuleSkipped):
         build_model_matrix(dataframe, [], seed=12)
+
+
+def test_model_matrix_cleans_scales_and_is_row_order_independent():
+    dataframe = pd.DataFrame(
+        {
+            "numeric": [1.0, 2.0, np.nan, np.inf, -np.inf, 5.0],
+            "all_missing": [np.nan] * 6,
+            "constant": [7] * 6,
+            "category": ["b", None, "a", "b", "c", None],
+            "object_feature": ["z", "x", None, "y", "x", "z"],
+        },
+        index=[12, 4, 25, 8, 31, 17],
+    )
+    original = dataframe.copy(deep=True)
+    features = list(dataframe.columns)
+
+    matrix = build_model_matrix(dataframe, features, seed=3)
+    shuffled = dataframe.sample(frac=1, random_state=7)
+    shuffled_matrix = build_model_matrix(shuffled, features, seed=99)
+    shuffled_positions = shuffled.index.get_indexer(dataframe.index)
+
+    assert matrix.shape == (len(dataframe), len(features))
+    assert matrix.dtype == np.float64
+    assert np.isfinite(matrix).all()
+    np.testing.assert_allclose(matrix, shuffled_matrix[shuffled_positions])
+    np.testing.assert_array_equal(matrix[:, 1], np.zeros(len(dataframe)))
+    np.testing.assert_array_equal(matrix[:, 2], np.zeros(len(dataframe)))
+    pd.testing.assert_frame_equal(dataframe, original)
+
+
+def test_dirty_dataframe_modules_do_not_fail_for_classification_or_regression():
+    row_count = 30
+    labels = [0] * 15 + [1] * 15
+    ratings = [index % 10 + 1 for index in range(row_count)]
+    ratings[0] = 100
+    numeric = [float(index % 7) for index in range(row_count)]
+    numeric[2] = np.nan
+    numeric[7] = np.inf
+    numeric[18] = -np.inf
+    numeric[24] = np.nan
+    categories = [None if index % 8 == 0 else f"group-{index % 3}" for index in range(row_count)]
+    dataframe = pd.DataFrame(
+        {
+            "numeric": numeric,
+            "rating": ratings,
+            "category": categories,
+            "object_feature": [f"object-{index % 4}" for index in range(row_count)],
+            "constant": [1] * row_count,
+            "label": labels,
+            "regression_target": [float(index % 6) for index in range(row_count)],
+        }
+    )
+    original = dataframe.copy(deep=True)
+
+    for task_type, target_column in (
+        (TaskType.BINARY_CLASSIFICATION, "label"),
+        (TaskType.REGRESSION, "regression_target"),
+    ):
+        request = DatasetAnalyticsInput(
+            dataset_id="dirty-data",
+            target_column=target_column,
+            task_type=task_type,
+        )
+        column_analytics, profile = profile_dataset(dataframe, request)
+        features = get_feature_columns(dataframe, profile)
+        numeric_columns = [
+            column
+            for column in profile.numeric_columns
+            if column != target_column
+        ]
+        correlations = compute_correlation_matrix(dataframe, numeric_columns)
+
+        for name, detector in DETECTORS.items():
+            _, status = analytics_runner._run_detector(
+                name,
+                detector,
+                dataframe,
+                features,
+                request,
+            )
+            assert status.status != ModuleStatus.FAILED, status.error_message
+
+        for name, check in CHECKS.items():
+            _, status = analytics_runner._run_check(
+                name,
+                check,
+                dataframe,
+                features,
+                profile,
+                column_analytics,
+                correlations,
+                request,
+            )
+            assert status.status != ModuleStatus.FAILED, status.error_message
+
+    pd.testing.assert_frame_equal(dataframe, original)
 
 
 def test_dataset_scores_count_distinct_successful_detectors():
@@ -99,7 +205,15 @@ def test_dataset_scores_count_distinct_successful_detectors():
                 flagged_count=2,
                 anomaly_score=1.0,
                 sample_indices=[0, 1],
-            )
+            ),
+            AnomalyEvidence(
+                evidence_id="iqr-002",
+                column_name="y",
+                detector_name="iqr",
+                flagged_count=2,
+                anomaly_score=1.0,
+                sample_indices=[0, 1],
+            ),
         ],
         "isolation_forest": [
             AnomalyEvidence(
@@ -134,6 +248,54 @@ def test_dataset_scores_count_distinct_successful_detectors():
     assert calculate_anomaly_score(4, evidence, status[:1]) == 0.0
     assert calculate_integrity_score(integrity) == 0.99
     assert calculate_integrity_score([]) == 0.0
+
+
+def test_anomaly_score_requires_two_iqr_columns_for_a_row_flag():
+    statuses = [
+        ModuleRunStatus(module_name="iqr", status=ModuleStatus.SUCCESS),
+        ModuleRunStatus(module_name="isolation_forest", status=ModuleStatus.SUCCESS),
+    ]
+    isolation_evidence = [
+        AnomalyEvidence(
+            evidence_id="isolation_forest-001",
+            column_name="__multivariate__",
+            detector_name="isolation_forest",
+            flagged_count=1,
+            anomaly_score=1.0,
+            sample_indices=[1],
+        )
+    ]
+    single_column_iqr = [
+        AnomalyEvidence(
+            evidence_id="iqr-001",
+            column_name="x",
+            detector_name="iqr",
+            flagged_count=1,
+            anomaly_score=1.0,
+            sample_indices=[1],
+        )
+    ]
+    two_column_iqr = single_column_iqr + [
+        AnomalyEvidence(
+            evidence_id="iqr-002",
+            column_name="y",
+            detector_name="iqr",
+            flagged_count=1,
+            anomaly_score=1.0,
+            sample_indices=[1],
+        )
+    ]
+
+    assert calculate_anomaly_score(
+        4,
+        {"iqr": single_column_iqr, "isolation_forest": isolation_evidence},
+        statuses,
+    ) == 0.0
+    assert calculate_anomaly_score(
+        4,
+        {"iqr": two_column_iqr, "isolation_forest": isolation_evidence},
+        statuses,
+    ) == 0.25
 
 
 def test_iqr_flags_all_outlier_positions():
@@ -172,6 +334,61 @@ def test_model_detectors_are_seeded_and_return_sorted_positions(classification_d
         isolation_forest.run(dataframe, [], request)
     with pytest.raises(ModuleSkipped):
         lof.run(dataframe.iloc[:1], features, request)
+
+
+def test_multivariate_detectors_cap_flagged_rows_and_keep_top_scores():
+    random_seed = 42
+    rng = np.random.default_rng(random_seed)
+    values = np.concatenate(
+        (
+            rng.normal(0.0, 0.2, size=(85, 2)),
+            rng.uniform(10.0, 100.0, size=(15, 2)),
+        )
+    )
+    dataframe = pd.DataFrame(values, columns=["feature_x", "feature_y"])
+    features = ["feature_x", "feature_y"]
+    request = DatasetAnalyticsInput(
+        dataset_id="dataset",
+        target_column="target",
+        task_type=TaskType.REGRESSION,
+        random_seed=random_seed,
+    )
+    matrix = build_model_matrix(dataframe, features, random_seed)
+    maximum_flagged = int(len(dataframe) * 0.10)
+
+    forest_model = SklearnIsolationForest(
+        contamination="auto",
+        random_state=random_seed,
+    )
+    forest_predictions = forest_model.fit_predict(matrix)
+    forest_candidates = np.flatnonzero(forest_predictions == -1)
+    forest_scores = -forest_model.score_samples(matrix)
+    assert len(forest_candidates) > maximum_flagged
+    expected_forest_positions = sorted(
+        forest_candidates[
+            np.argsort(forest_scores[forest_candidates])[-maximum_flagged:]
+        ].tolist()
+    )
+
+    lof_model = SklearnLocalOutlierFactor(
+        n_neighbors=20,
+        contamination="auto",
+    )
+    lof_predictions = lof_model.fit_predict(matrix)
+    lof_candidates = np.flatnonzero(lof_predictions == -1)
+    lof_scores = -lof_model.negative_outlier_factor_
+    assert len(lof_candidates) > maximum_flagged
+    expected_lof_positions = sorted(
+        lof_candidates[np.argsort(lof_scores[lof_candidates])[-maximum_flagged:]].tolist()
+    )
+
+    forest_evidence = isolation_forest.run(dataframe, features, request)
+    lof_evidence = lof.run(dataframe, features, request)
+
+    assert forest_evidence[0].flagged_count == maximum_flagged
+    assert forest_evidence[0].sample_indices == expected_forest_positions
+    assert lof_evidence[0].flagged_count == maximum_flagged
+    assert lof_evidence[0].sample_indices == expected_lof_positions
 
 
 def test_lof_uses_seeded_novelty_path_for_large_datasets(monkeypatch):
@@ -227,6 +444,57 @@ def test_label_consistency_and_duplicate_conflicts(classification_data):
     )
     assert conflicts[0].sample_indices == [0, 1]
     assert conflicts[0].metric_value == 0.5
+
+
+def test_label_consistency_saturates_score_at_twenty_five_percent(monkeypatch):
+    row_count = 1000
+    flagged_count = 150
+    dataframe = pd.DataFrame(
+        {
+            "feature": np.arange(row_count),
+            "label": [1] * flagged_count + [0] * (row_count - flagged_count),
+        }
+    )
+    request = DatasetAnalyticsInput(
+        dataset_id="dataset",
+        target_column="label",
+        task_type=TaskType.BINARY_CLASSIFICATION,
+    )
+
+    class FixedNeighbors:
+        def __init__(self, n_neighbors: int):
+            self.n_neighbors = n_neighbors
+
+        def fit(self, matrix: np.ndarray) -> "FixedNeighbors":
+            return self
+
+        def kneighbors(
+            self,
+            matrix: np.ndarray,
+            return_distance: bool = False,
+        ) -> np.ndarray:
+            del return_distance
+            zero_label_neighbors = np.arange(flagged_count, flagged_count + 5)
+            return np.array(
+                [
+                    np.concatenate(([position], zero_label_neighbors))
+                    for position in range(len(matrix))
+                ],
+                dtype=np.int64,
+            )[:, : self.n_neighbors]
+
+    monkeypatch.setattr(label_consistency, "NearestNeighbors", FixedNeighbors)
+    evidence = label_consistency.run(
+        dataframe,
+        ["feature"],
+        None,
+        [],
+        {},
+        request,
+    )
+
+    assert evidence[0].flagged_count == flagged_count
+    assert evidence[0].evidence_score == pytest.approx(0.6)
 
 
 def test_column_integrity_checks(classification_data):
@@ -323,6 +591,64 @@ def test_distribution_shift_handles_seeded_small_dataset():
     assert all(item.sample_indices == sorted(item.sample_indices) for item in evidence)
     with pytest.raises(ModuleSkipped):
         distribution_shift.run(dataframe.iloc[:4], ["feature", "category"], request)
+
+
+def test_distribution_shift_merges_rare_categories(monkeypatch):
+    rare_values = [f"rare-{index}" for index in range(5)]
+    feature = pd.Series(["common"] * 95 + rare_values)
+    validation_fold = np.array([False] * 95 + [True] * 5)
+    contingency_shapes: list[tuple[int, ...]] = []
+
+    def capture_contingency(contingency, correction):
+        del correction
+        contingency_shapes.append(contingency.shape)
+        return 0.0, 0.5, 1, None
+
+    monkeypatch.setattr(
+        distribution_shift,
+        "chi2_contingency",
+        capture_contingency,
+    )
+
+    assert distribution_shift._categorical_test(feature, validation_fold) is not None
+    assert contingency_shapes == [(2, 2)]
+    assert distribution_shift._categorical_test(
+        pd.Series(range(100)),
+        np.array([True] * 20 + [False] * 80),
+    ) is None
+
+
+def test_distribution_shift_corrects_for_all_feature_fold_tests():
+    row_count = 1000
+    feature_count = 40
+    seed = 41
+    rng = np.random.default_rng(seed)
+    values = rng.normal(size=(row_count, feature_count))
+    columns = [f"feature_{index}" for index in range(feature_count)]
+    dataframe = pd.DataFrame(values, columns=columns)
+    dataframe["target"] = np.arange(row_count, dtype=np.float64)
+    request = DatasetAnalyticsInput(
+        dataset_id="distribution-shift",
+        target_column="target",
+        task_type=TaskType.REGRESSION,
+        random_seed=seed,
+    )
+
+    assert distribution_shift.run(dataframe, columns, request) == []
+
+    shifted_data = dataframe.copy(deep=True)
+    first_fold_positions = next(
+        KFold(n_splits=5, shuffle=True, random_state=seed).split(
+            np.arange(row_count)
+        )
+    )[1]
+    shifted_data.loc[first_fold_positions, "feature_0"] += 20.0
+    evidence = distribution_shift.run(shifted_data, columns, request)
+
+    shifted_evidence = next(item for item in evidence if item.column_name == "feature_0")
+    assert shifted_evidence.sample_indices == []
+    assert shifted_evidence.flagged_count == 0
+    assert 0.2 <= shifted_evidence.anomaly_score <= 1.0
 
 
 def test_runner_persists_json_and_agent_digest_omits_raw_values(tmp_path, monkeypatch):

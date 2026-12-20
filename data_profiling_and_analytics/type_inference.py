@@ -1,6 +1,5 @@
 """Infer semantic column types from pandas Series."""
 
-import numpy as np
 import pandas as pd
 from pandas.api.types import (
     is_datetime64_any_dtype,
@@ -60,16 +59,9 @@ def infer_column_type(series: pd.Series) -> ColumnType:
     ):
         return ColumnType.ID_LIKE
 
-    if is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype):
-        numeric_values = pd.to_numeric(values, errors="coerce").to_numpy(
-            dtype=np.float64,
-            na_value=np.nan,
-        )
-        finite_values = numeric_values[np.isfinite(numeric_values)]
-        has_non_integer_values = bool(
-            np.any(finite_values != np.trunc(finite_values))
-        )
-        if cardinality > 10 or has_non_integer_values:
-            return ColumnType.NUMERIC
+    # Numeric codes such as MSSubClass will be treated as numeric; this is a
+    # known, accepted limitation.
+    if is_numeric_dtype(dtype):
+        return ColumnType.NUMERIC
 
     return ColumnType.CATEGORICAL

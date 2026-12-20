@@ -1,9 +1,12 @@
 """Synthetic-data checks for the profiling and analytics pipeline."""
 
 import hashlib
+import importlib.util
 from datetime import datetime, timezone
 
+import numpy as np
 import pandas as pd
+from sklearn.datasets import make_classification
 
 import common.paths as storage_paths
 from common.json_io import save_json
@@ -14,8 +17,12 @@ from data_profiling_and_analytics.profiler import (
     profile_dataset,
 )
 from data_profiling_and_analytics.runner import run_analytics
+from schemas.analytics_schema import DatasetAnalyticsInput
 from schemas.common_schema import ModuleStatus, TaskType
 from schemas.ingestion_schema import DatasetInfo
+
+_CLASSIFICATION_SAMPLE_COUNT = 500
+_LABEL_FLIP_FRACTION = 0.05
 
 
 def _store_dataset(dataset_id: str, dataframe: pd.DataFrame) -> None:
@@ -118,3 +125,64 @@ def test_regression_runner_skips_classification_only_checks(
     assert statuses["label_consistency"] == ModuleStatus.SKIPPED
     assert statuses["confident_learning"] == ModuleStatus.SKIPPED
     assert statuses["duplicate_conflicts"] == ModuleStatus.SKIPPED
+
+
+def test_classification_runner_handles_flipped_labels(
+    tmp_path,
+    monkeypatch,
+):
+    random_seed = 31
+    features, original_labels = make_classification(
+        n_samples=_CLASSIFICATION_SAMPLE_COUNT,
+        n_features=4,
+        n_informative=3,
+        n_redundant=0,
+        n_clusters_per_class=1,
+        class_sep=2.0,
+        random_state=random_seed,
+    )
+    rng = np.random.default_rng(random_seed)
+    flipped_indices = rng.choice(
+        _CLASSIFICATION_SAMPLE_COUNT,
+        size=int(_CLASSIFICATION_SAMPLE_COUNT * _LABEL_FLIP_FRACTION),
+        replace=False,
+    )
+    labels = original_labels.copy()
+    labels[flipped_indices] = 1 - labels[flipped_indices]
+    dataframe = pd.DataFrame(
+        {
+            **{
+                f"feature_{index}": features[:, index]
+                for index in range(features.shape[1])
+            },
+            "category": np.where(original_labels == 0, "group-a", "group-b"),
+            "label": labels,
+        }
+    )
+    request = DatasetAnalyticsInput(
+        dataset_id="classification-flipped-labels",
+        target_column="label",
+        task_type=TaskType.BINARY_CLASSIFICATION,
+        random_seed=random_seed,
+    )
+
+    monkeypatch.setattr(storage_paths, "STORAGE_ROOT", tmp_path / "storage")
+    _store_dataset(request.dataset_id, dataframe)
+    output = run_analytics(request)
+    statuses = {status.module_name: status.status for status in output.module_status}
+
+    assert all(status != ModuleStatus.FAILED for status in statuses.values())
+    assert statuses["label_consistency"] == ModuleStatus.SUCCESS
+    assert statuses["duplicate_conflicts"] == ModuleStatus.SUCCESS
+    assert statuses["confident_learning"] == (
+        ModuleStatus.SUCCESS
+        if importlib.util.find_spec("cleanlab") is not None
+        else ModuleStatus.SKIPPED
+    )
+    flagged_positions = {
+        position
+        for item in output.integrity_evidence
+        if item.check_name == "label_consistency"
+        for position in item.sample_indices
+    }
+    assert set(flipped_indices) & flagged_positions
