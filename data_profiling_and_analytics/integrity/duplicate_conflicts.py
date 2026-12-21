@@ -15,6 +15,8 @@ _CLASSIFICATION_TASKS = {
     TaskType.BINARY_CLASSIFICATION,
     TaskType.MULTICLASS_CLASSIFICATION,
 }
+DUPLICATE_CONFLICTS_SATURATION = 0.25
+DUPLICATE_CONFLICTS_SCORE_OFFSET = 0.001
 
 
 def run(
@@ -63,7 +65,13 @@ def run(
                 f"{flagged_count} rows ({percentage:.1f}%) were flagged in "
                 "duplicate feature groups with inconsistent labels."
             ),
-            evidence_score=float(min(1.0, fraction / 0.05)),
+            evidence_score=float(
+                min(
+                    1.0,
+                    fraction / DUPLICATE_CONFLICTS_SATURATION
+                    + DUPLICATE_CONFLICTS_SCORE_OFFSET,
+                )
+            ),
             sample_indices=ordered_positions,
         )
     ]

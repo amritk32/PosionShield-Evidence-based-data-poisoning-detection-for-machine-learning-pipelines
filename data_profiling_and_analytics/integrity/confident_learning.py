@@ -21,6 +21,7 @@ _CLASSIFICATION_TASKS = {
     TaskType.BINARY_CLASSIFICATION,
     TaskType.MULTICLASS_CLASSIFICATION,
 }
+CONFIDENT_LEARNING_SATURATION = 0.25
 
 
 def run(
@@ -101,7 +102,9 @@ def run(
                 f"{flagged_count} rows ({percentage:.1f}%) were flagged as label "
                 "issues by out-of-fold confident learning."
             ),
-            evidence_score=float(min(1.0, fraction / 0.10)),
+            evidence_score=float(
+                min(1.0, fraction / CONFIDENT_LEARNING_SATURATION)
+            ),
             sample_indices=sorted(int(position) for position in flagged_positions),
         )
     ]

@@ -16,9 +16,11 @@ from data_ingestion.service import (
     validate_target,
 )
 from data_profiling_and_analytics.detectors import (
+    dbscan,
     distribution_shift,
     isolation_forest,
     iqr,
+    kmeans,
     lof,
 )
 from data_profiling_and_analytics.integrity import (
@@ -68,6 +70,8 @@ DETECTORS: dict[str, Detector] = {
     "iqr": iqr.run,
     "isolation_forest": isolation_forest.run,
     "lof": lof.run,
+    "kmeans": kmeans.run,
+    "dbscan": dbscan.run,
     "distribution_shift": distribution_shift.run,
 }
 
@@ -79,7 +83,7 @@ CHECKS: dict[str, IntegrityCheck] = {
     "duplicate_conflicts": duplicate_conflicts.run,
 }
 
-_ROW_LEVEL_DETECTORS = {"iqr", "isolation_forest", "lof"}
+_ROW_LEVEL_DETECTORS = {"iqr", "isolation_forest", "lof", "kmeans", "dbscan"}
 
 
 def _run_detector(

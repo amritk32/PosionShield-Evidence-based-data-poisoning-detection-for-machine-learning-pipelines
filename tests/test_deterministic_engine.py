@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -17,9 +18,11 @@ import data_profiling_and_analytics.runner as analytics_runner
 from common.exceptions import ModuleSkipped
 from common.json_io import save_json
 from data_profiling_and_analytics.detectors import (
+    dbscan,
     distribution_shift,
     iqr,
     isolation_forest,
+    kmeans,
     lof,
 )
 from data_profiling_and_analytics.integrity import (
@@ -446,6 +449,108 @@ def test_label_consistency_and_duplicate_conflicts(classification_data):
     assert conflicts[0].metric_value == 0.5
 
 
+def test_duplicate_conflicts_score_for_known_fraction(classification_data):
+    _, request, analytics, profile = classification_data
+    conflicting_count = 94
+    row_count = 1000
+    dataframe = pd.DataFrame(
+        {
+            "feature": ["shared"] * conflicting_count
+            + [f"unique-{position}" for position in range(row_count - conflicting_count)],
+            "label": [0] * (conflicting_count // 2)
+            + [1] * (conflicting_count // 2)
+            + [0] * (row_count - conflicting_count),
+        }
+    )
+
+    evidence = duplicate_conflicts.run(
+        dataframe,
+        ["feature"],
+        profile,
+        analytics,
+        {},
+        request,
+    )
+
+    assert evidence[0].metric_value == pytest.approx(0.094)
+    assert evidence[0].evidence_score == pytest.approx(0.377)
+
+
+def test_confident_learning_score_for_known_fraction(monkeypatch):
+    row_count = 1000
+    flagged_count = 94
+    dataframe = pd.DataFrame(
+        {
+            "feature": np.arange(row_count, dtype=np.float64),
+            "label": [0] * (row_count // 2) + [1] * (row_count // 2),
+        }
+    )
+    request = DatasetAnalyticsInput(
+        dataset_id="dataset",
+        target_column="label",
+        task_type=TaskType.BINARY_CLASSIFICATION,
+        random_seed=42,
+    )
+
+    def fake_import_module(name: str):
+        assert name == "cleanlab.filter"
+
+        def find_label_issues(labels, pred_probs):
+            del pred_probs
+            return np.arange(len(labels)) < flagged_count
+
+        return SimpleNamespace(find_label_issues=find_label_issues)
+
+    monkeypatch.setattr(
+        confident_learning.importlib,
+        "import_module",
+        fake_import_module,
+    )
+
+    def fake_cross_val_predict(*args, **kwargs):
+        del args, kwargs
+        return np.full((row_count, 2), 0.5)
+
+    monkeypatch.setattr(
+        confident_learning,
+        "cross_val_predict",
+        fake_cross_val_predict,
+    )
+
+    evidence = confident_learning.run(
+        dataframe,
+        ["feature"],
+        None,
+        [],
+        {},
+        request,
+    )
+
+    assert evidence[0].metric_value == pytest.approx(0.094)
+    assert evidence[0].evidence_score == pytest.approx(0.376)
+
+
+def test_kmeans_and_dbscan_flag_distant_samples_deterministically():
+    rng = np.random.default_rng(42)
+    dense_points = rng.normal(0.0, 0.2, size=(100, 2))
+    values = np.vstack([dense_points, [[8.0, 8.0]]])
+    dataframe = pd.DataFrame(values, columns=["feature_a", "feature_b"])
+    request = DatasetAnalyticsInput(
+        dataset_id="dataset",
+        target_column="unused",
+        task_type=TaskType.REGRESSION,
+        random_seed=42,
+    )
+
+    for detector in (kmeans, dbscan):
+        first = detector.run(dataframe, ["feature_a", "feature_b"], request)
+        second = detector.run(dataframe, ["feature_a", "feature_b"], request)
+
+        assert first == second
+        assert first
+        assert 100 in first[0].sample_indices
+
+
 def test_label_consistency_saturates_score_at_twenty_five_percent(monkeypatch):
     row_count = 1000
     flagged_count = 150
@@ -693,7 +798,14 @@ def test_runner_persists_json_and_agent_digest_omits_raw_values(tmp_path, monkey
     output = run_analytics(request)
     digest = summarize_for_agents(output)
 
-    assert set(DETECTORS) == {"iqr", "isolation_forest", "lof", "distribution_shift"}
+    assert set(DETECTORS) == {
+        "iqr",
+        "isolation_forest",
+        "lof",
+        "kmeans",
+        "dbscan",
+        "distribution_shift",
+    }
     assert set(CHECKS) == {
         "label_consistency",
         "confident_learning",
