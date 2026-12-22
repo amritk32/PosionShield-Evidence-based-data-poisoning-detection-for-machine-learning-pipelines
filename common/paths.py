@@ -30,3 +30,28 @@ def analytics_path(dataset_id: str) -> Path:
 def running_marker_path(dataset_id: str) -> Path:
     """Return the analytics-in-progress marker path."""
     return dataset_dir(dataset_id) / "analytics.running"
+
+
+def preprocessing_configuration_path(dataset_id: str, configuration_id: str) -> Path:
+    """Return one persisted preprocessing recommendation configuration."""
+    return (
+        dataset_dir(dataset_id)
+        / "preprocessing"
+        / configuration_id
+        / "configuration.json"
+    )
+
+
+def preprocessing_execution_dir(
+    dataset_id: str,
+    configuration_id: str,
+    execution_id: str,
+) -> Path:
+    """Return the artifact directory for one preprocessing execution."""
+    return (
+        dataset_dir(dataset_id)
+        / "preprocessing"
+        / configuration_id
+        / "executions"
+        / execution_id
+    )

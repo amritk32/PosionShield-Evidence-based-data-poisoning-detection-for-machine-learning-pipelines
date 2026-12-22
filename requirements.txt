@@ -4,6 +4,7 @@ python-multipart
 pandas
 numpy
 scikit-learn
+joblib
 scipy
 cleanlab
 pydantic
